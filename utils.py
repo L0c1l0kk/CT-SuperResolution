@@ -2,11 +2,14 @@ import warnings
 
 import numpy as np
 import SimpleITK as sitk
-import trimesh, vtk, os, tqdm
+import trimesh, vtk, os, tqdm, math
 import pyvista as pv
 import nibabel as nib
 from skimage import measure
 from pathlib import Path
+import matplotlib.pyplot as plt
+from PIL import Image
+import pandas as pd
 
 from totalsegmentator.python_api import totalsegmentator
 from totalsegmentator.alignment import undo_canonical
@@ -129,6 +132,186 @@ def _closest_distances(mesh_pv: pv.PolyData, pts: np.ndarray) -> np.ndarray:
     _, closest = mesh_pv.find_closest_cell(pts, return_closest_point=True)
     return np.linalg.norm(pts - closest, axis=1)
 
+def nnunet_model_dir(dataset, trainer="nnUNetTrainer", plans="nnUNetPlans",
+                     configuration="3d_fullres", results_root=None):
+    """<nnUNet_results>/<dataset>/<trainer>__<plans>__<configuration>"""
+    root = Path(results_root if results_root is not None else os.environ["nnUNet_results"])
+    return root / dataset / f"{trainer}__{plans}__{configuration}"
+
+
+
+def _prediction_dirs(pred_dir: Path, trainer=None, plans=None, config=None) -> dict[str, Path]:
+    """{group name: folder with predictions}. nnU-Net layout -> one group per fold,
+    otherwise the folder itself as a single group called 'test'."""
+    if(trainer is not None and plans is not None and config is not None):
+        root=Path(os.environ["nnUNet_results"])
+        pred_dir=root / pred_dir / f"{trainer}__{plans}__{config}"
+    if not pred_dir.is_dir():
+        raise FileNotFoundError(f"Prediction directory not found: {pred_dir}")
+    fold_dirs = sorted(pred_dir.glob("fold_*/validation"))
+    if fold_dirs:
+        return {d.parent.name: d for d in fold_dirs}
+    return {"test": pred_dir}
+
+
+def evaluate_folds(pred_dir, subjects_dir=None, trainer=None, plans=None, config=None, **metric_kwargs) -> pd.DataFrame:
+    """Runs calculate_metrics on every prediction (any label > 0 counts as femur).
+
+    The GT STL of a case is <subjects_dir>/<case>/<case>.stl (default: HFValid/Subjects).
+    metric_kwargs are forwarded to calculate_metrics (level, n_points, tolerances_mm, seed).
+    nnunet_kwargs:
+        trainer, plans, config names
+
+    Returns a DataFrame: fold, case, assd_mm, hd95_mm, surface_dice_<tol>mm
+    If all predictions sit in pred_dir, no fold column is returned. If pred_dir contains fold_*/validation, the fold column is included.
+    """
+    subjects = Path(subjects_dir) if subjects_dir is not None else Path(HFValid) / "Subjects"
+
+    rows = []
+    for group, d in tqdm.tqdm(_prediction_dirs(Path(pred_dir), trainer=trainer, plans=plans, config=config).items(), desc="Evaluating folds"):
+        files = sorted(d.glob("*.nii.gz"))
+        if not files:
+            warnings.warn(f"{group}: no *.nii.gz predictions in {d}")
+        for f in files:
+            case = f.name.removesuffix(".nii.gz")
+            row = {"fold": group, "subject_id": case.removeprefix("Pat")}
+            try:
+                mask = sitk.Cast(sitk.ReadImage(str(f)) > 0, sitk.sitkUInt8)
+                m = calculate_metrics(mask, subjects / case / f"{case}.stl", **metric_kwargs)
+                row["assd_mm"] = float(m["assd_mm"])
+                row["hd95_mm"] = float(m["hd95_mm"])
+                for tol, val in m["surface_dice"].items():
+                    row[f"surface_dice_{float(tol):g}mm"] = float(val)
+            except Exception as e:
+                warnings.warn(f"{group} {case}: metrics failed ({e!r})")
+            rows.append(row)
+
+    df=pd.DataFrame(rows).sort_values(["fold", "subject_id"]).reset_index(drop=True)
+    df["subject_id"] = df["subject_id"].astype(int)
+    if(all(df["fold"] == "test")):
+        df.drop(columns="fold", inplace=True)
+    return df
+
+
+def _title(col: str) -> str:
+    if col.startswith("surface_dice_"):
+        return f"Surface Dice @ {col.removeprefix('surface_dice_').removesuffix('mm')} mm"
+    return {"assd_mm": "ASSD [mm]",
+            "hd95_mm": "HD95 [mm]"}.get(col, col)
+
+
+def plot_metrics(df: pd.DataFrame, out_path=None, by: str = "fold"):
+    if by not in df.columns:
+        raise KeyError(f"'{by}' is not a column of df (columns: {list(df.columns)})")
+    skip = {"fold", "subject_id", by}
+    cols = [c for c in df.select_dtypes("number").columns if c not in skip]
+    names = list(df[by].dropna().unique())
+    ncols = 2
+    nrows = math.ceil(len(cols) / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6.5 * ncols, 4 * nrows), squeeze=False)
+    rng = np.random.default_rng(0)
+
+    for ax, col in zip(axes.ravel(), cols):
+        groups = [df.loc[df[by] == n, col].dropna().to_numpy(float) for n in names]
+        pooled = df[col].dropna().to_numpy(float)
+        labels = [str(n) for n in names]
+        if len(names) > 1:
+            groups.append(pooled)
+            labels.append("all")
+        ax.boxplot(groups, showmeans=True, showfliers=False)
+        for x, g in enumerate(groups, 1):
+            if len(names) > 1 and x == len(groups):
+                continue  # no points on the pooled box
+            ax.scatter(x + rng.uniform(-0.15, 0.15, len(g)), g, s=12, alpha=0.5, color="k", zorder=3)
+        ax.set_xticks(range(1, len(groups) + 1), labels)
+        ax.set_xlabel(by)
+        summary = f"{pooled.mean():.3f} ± {pooled.std():.3f} (n={len(pooled)})" if len(pooled) else "no data"
+        ax.set_title(f"{_title(col)}\nall: {summary}", fontsize=10)
+        ax.grid(axis="y", alpha=0.3)
+    for ax in axes.ravel()[len(cols):]:
+        ax.set_visible(False)
+
+    fig.tight_layout()
+    if out_path is not None:
+        fig.savefig(out_path, dpi=150)
+    return fig
+
+def show_nnunet_progress(
+    dataset,
+    trainer="nnUNetTrainer_250epochs",
+    plans="nnUNetPlans_CTonly",
+    configuration="3d_fullres",
+    results_dir=None,
+    folds=None,
+):
+    if results_dir is None:
+        results_dir = os.environ.get("nnUNet_results")
+        if results_dir is None:
+            raise ValueError("Specify results_dir or set nnUNet_results.")
+
+    model_dir = (
+        Path(results_dir) / dataset
+        / f"{trainer}__{plans}__{configuration}"
+    )
+
+    if not model_dir.is_dir():
+        raise FileNotFoundError(f"Model directory not found: {model_dir}")
+
+    if folds is None:
+        folds = sorted(
+            int(p.name.split("_")[1])
+            for p in model_dir.glob("fold_*")
+            if p.is_dir() and p.name.split("_")[1].isdigit()
+        )
+
+    if not folds:
+        raise FileNotFoundError("No folds found.")
+
+    images = []
+    for fold in folds:
+        path = model_dir / f"fold_{fold}" / "progress.png"
+        images.append(
+            Image.open(path).convert("RGB") if path.exists() else None
+        )
+
+    # Match figure dimensions to the progress image aspect ratio
+    valid_images = [im for im in images if im is not None]
+    if valid_images:
+        aspect = valid_images[0].width / valid_images[0].height
+    else:
+        aspect = 2.0
+
+    panel_width = 6
+    n = len(folds)
+
+    fig, axes = plt.subplots(
+        1, n,
+        figsize=(panel_width * n, panel_width / aspect / 0.94),
+        squeeze=False
+    )
+
+    fig.subplots_adjust(
+        left=0, right=1,
+        bottom=0, top=0.94,
+        wspace=0
+    )
+
+    for i, (ax, fold, img) in enumerate(zip(axes[0], folds, images)):
+        if img is not None:
+            ax.imshow(img)
+        else:
+            ax.text(0.5, 0.5, "progress.png not found",
+                    ha="center", va="center")
+
+        ax.axis("off")
+        fig.text(
+            (i + 0.5) / n, 0.985,
+            f"Fold {fold}",
+            ha="center", va="top",
+            fontsize=12
+        )
+
+    return fig, axes
 
 def calculate_metrics(
     pred: sitk.Image,          # binary mask, probability map, or signed distance
@@ -139,6 +322,13 @@ def calculate_metrics(
     tolerances_mm=(0.5, 1.0),
     seed=0,
 ):
+    """
+    Calculate metrics between a prediction image and a ground truth mesh.
+    Returns a dictionary with the following keys:
+        - "assd_mm": Average symmetric surface distance in mm.
+        - "hd95_mm": 95th percentile of the Hausdorff distance in mm
+        - "surface_dice": Dictionary with surface Dice coefficients for each tolerance in `tolerances_mm`.
+    """
     if not (sitk.GetArrayViewFromImage(pred) > level).any():
         raise ValueError("Prediction has no foreground.")
 
