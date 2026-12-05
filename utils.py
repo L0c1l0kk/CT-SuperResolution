@@ -168,11 +168,11 @@ def evaluate_folds(pred_dir, subjects_dir=None, trainer=None, plans=None, config
     subjects = Path(subjects_dir) if subjects_dir is not None else Path(HFValid) / "Subjects"
 
     rows = []
-    for group, d in tqdm.tqdm(_prediction_dirs(Path(pred_dir), trainer=trainer, plans=plans, config=config).items(), desc="Evaluating folds"):
+    for group, d in _prediction_dirs(Path(pred_dir), trainer=trainer, plans=plans, config=config).items():
         files = sorted(d.glob("*.nii.gz"))
         if not files:
             warnings.warn(f"{group}: no *.nii.gz predictions in {d}")
-        for f in files:
+        for f in tqdm.tqdm(files,desc=f"Evaluating fold {group}") :
             case = f.name.removesuffix(".nii.gz")
             row = {"fold": group, "subject_id": case.removeprefix("Pat")}
             try:
@@ -200,33 +200,40 @@ def _title(col: str) -> str:
             "hd95_mm": "HD95 [mm]"}.get(col, col)
 
 
-def plot_metrics(df: pd.DataFrame, out_path=None, by: str = "fold"):
+def plot_metrics(df: pd.DataFrame, out_path=None, by: str = "fold", pooled: bool | None = None):
+    """One panel per metric: box + per-patient points for each value of `by` (default: fold).
+    pooled: also draw an 'all' box over every row. Default: only when by == 'fold'."""
     if by not in df.columns:
         raise KeyError(f"'{by}' is not a column of df (columns: {list(df.columns)})")
+    if pooled is None:
+        pooled = by == "fold"
     skip = {"fold", "subject_id", by}
     cols = [c for c in df.select_dtypes("number").columns if c not in skip]
     names = list(df[by].dropna().unique())
+    show_all = pooled and len(names) > 1
+    labels = [str(n) for n in names] + (["all"] if show_all else [])
+
     ncols = 2
     nrows = math.ceil(len(cols) / ncols)
-    fig, axes = plt.subplots(nrows, ncols, figsize=(6.5 * ncols, 4 * nrows), squeeze=False)
+    panel_w = max(6.5, 0.8 * len(labels) + 1.5)  # grow with the number of boxes
+    fig, axes = plt.subplots(nrows, ncols, figsize=(panel_w * ncols, 4.5 * nrows), squeeze=False)
     rng = np.random.default_rng(0)
 
     for ax, col in zip(axes.ravel(), cols):
         groups = [df.loc[df[by] == n, col].dropna().to_numpy(float) for n in names]
-        pooled = df[col].dropna().to_numpy(float)
-        labels = [str(n) for n in names]
-        if len(names) > 1:
-            groups.append(pooled)
-            labels.append("all")
+        if show_all:
+            groups.append(df[col].dropna().to_numpy(float))
         ax.boxplot(groups, showmeans=True, showfliers=False)
         for x, g in enumerate(groups, 1):
-            if len(names) > 1 and x == len(groups):
+            if show_all and x == len(groups):
                 continue  # no points on the pooled box
             ax.scatter(x + rng.uniform(-0.15, 0.15, len(g)), g, s=12, alpha=0.5, color="k", zorder=3)
-        ax.set_xticks(range(1, len(groups) + 1), labels)
-        ax.set_xlabel(by)
-        summary = f"{pooled.mean():.3f} ± {pooled.std():.3f} (n={len(pooled)})" if len(pooled) else "no data"
-        ax.set_title(f"{_title(col)}\nall: {summary}", fontsize=10)
+        ax.set_xticks(range(1, len(groups) + 1), labels,
+                      rotation=45, ha="right", rotation_mode="anchor")
+        title = _title(col)
+        if show_all and len(groups[-1]):
+            title += f"\nall: {groups[-1].mean():.3f} ± {groups[-1].std():.3f} (n={len(groups[-1])})"
+        ax.set_title(title, fontsize=10)
         ax.grid(axis="y", alpha=0.3)
     for ax in axes.ravel()[len(cols):]:
         ax.set_visible(False)
