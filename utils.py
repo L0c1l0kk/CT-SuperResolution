@@ -2,7 +2,7 @@ import warnings
 
 import numpy as np
 import SimpleITK as sitk
-import trimesh, vtk, os, tqdm, math
+import trimesh, vtk, os, tqdm, math, shutil
 import pyvista as pv
 import nibabel as nib
 from skimage import measure
@@ -20,7 +20,7 @@ from vtkmodules.util.numpy_support import vtk_to_numpy, numpy_to_vtk, numpy_to_v
 from surface_distance import metrics as surface_metrics
 
 
-from config import HFValid, pred_path, TARGETS
+from config import HFValid, HFValid_pred_path, TARGETS, Fischer, Fischer_pred_path
 
 def stl_to_ct_mask(stl_path, ct_path=None, ct_image=None):
     
@@ -456,8 +456,24 @@ def run_total_with_probs(nifti_path, out_prefix, device, targets, work_dir):
             prob_files[tid].with_suffix(".pkl").unlink(missing_ok=True)
     return result
 
+def _nib_to_sitk(nib_img: nib.Nifti1Image) -> sitk.Image:
+    data = np.asanyarray(nib_img.dataobj)
+    sitk_img = sitk.GetImageFromArray(np.transpose(data, (2, 1, 0)))
 
-def ts_predict(subject_ids: list[int] | str, device: str = "gpu", output_dir: str = pred_path):
+    affine = nib_img.affine.copy()
+    affine[:2, :] *= -1
+
+    spacing = np.linalg.norm(affine[:3, :3], axis=0)
+    direction = affine[:3, :3] / spacing
+    origin = affine[:3, 3]
+
+    sitk_img.SetSpacing(spacing.tolist())
+    sitk_img.SetOrigin(origin.tolist())
+    sitk_img.SetDirection(direction.flatten().tolist())
+
+    return sitk_img
+
+def ts_predict_hfvalid(subject_ids: list[int] | str, device: str = "gpu", output_dir: str = HFValid_pred_path):
     """Run TotalSegmentator (standard 1.5 mm `total` model) on HFValid subjects.
 
     Written to <output_dir>/<subject>/:
@@ -525,6 +541,79 @@ def ts_predict(subject_ids: list[int] | str, device: str = "gpu", output_dir: st
             lowres_mask = nib.Nifti1Image((lowres_array == label).astype(np.uint8), lowres["labels"].affine)
             nib.save(lowres_mask, os.path.join(out_dir, f"{name}_mask_1p5mm.nii.gz"))
             nib.save(lowres["probs"][name], os.path.join(out_dir, f"{name}_prob_1p5mm.nii.gz"))
+            
+
+def ts_predict_inf(subject_ids: list[int] | str, target_bones: list[str] | list[int], device: str = "gpu", output_dir: str = Fischer_pred_path, overwrite: bool = False) -> None:
+    """Run TotalSegmentator (standard 1.5 mm `total` model) for inference, primarily designed for Fischer lower-extremity CT.
+
+    Written to <output_dir>:
+        imagesTs/<subject_id>_<bone_id>_0001.nii.gz                       per-subject per-bone coarse masks (TotalSegmentator output)
+        imagesTs/<subject_id>_<bone_id>_0000.nii.gz                       original CT image for each subject and bone
+
+    The coarse mask is binary (0/1) and holds one bone: target_bones[k] of subject s is case
+    s_k. Empty masks (TotalSegmentator found nothing) are written too, so the
+    numbering stays complete. Subjects whose files all exist are skipped unless overwrite=True.
+    """
+
+    images_dir = os.path.join(Fischer, "lower_extremity_ct","imagesTr")
+    labels_dir = os.path.join(Fischer, "lower_extremity_ct","labelsTr")
+    if isinstance(subject_ids, str):
+        if subject_ids.lower() != "all":
+            raise ValueError(f"Invalid subject_ids string: {subject_ids}. Use 'all' or a list of integers.")
+        available_subjects = [f.name.removesuffix("_0000.nii.gz") for f in Path(images_dir).glob("*_0000.nii.gz")]
+        if len(available_subjects) != 30:
+            raise ValueError("Missing patients. Check the data.")
+    else:
+        subjects = {f"{i:03d}" for i in subject_ids}
+        available_subjects = subjects & {f.name.removesuffix("_0000.nii.gz") for f in Path(images_dir).glob("*_0000.nii.gz")}
+        if not available_subjects:
+            raise ValueError(f"No patients found in {images_dir}. Check the path.")
+        if available_subjects != subjects:
+            raise ValueError(f"Missing patients: {subjects - available_subjects}")
+
+    if not len({f.name.removesuffix(".nii.gz") for f in Path(labels_dir).glob("*.nii.gz")} & set(available_subjects))==len(available_subjects):
+        raise ValueError(f"Missing labels in {labels_dir}")
+
+    n_bones = len(target_bones)
+    label_indices = [_total_inv[name] for name in target_bones] if isinstance(target_bones[0], str) else target_bones
+    out_dir = os.path.join(output_dir, "imagesTs")
+    os.makedirs(out_dir, exist_ok=True)
+
+    for subject in tqdm.tqdm(sorted(available_subjects), desc="TotalSegmentator predictions"):
+        ct_path = os.path.join(images_dir, f"{subject}_0000.nii.gz")
+        case_ids = [f"{subject}_{k:03d}" for k in range(n_bones)]
+        mask_paths = [os.path.join(out_dir, f"{c}_0001.nii.gz") for c in case_ids]
+        ct_copies = [os.path.join(out_dir, f"{c}_0000.nii.gz") for c in case_ids]
+        if not overwrite and all(os.path.exists(p) for p in mask_paths + ct_copies):
+            continue  # TotalSegmentator is the expensive part: resume instead of redoing it
+
+        pred = totalsegmentator(input=ct_path, output=None, ml=True, device=device, quiet=True)
+        pred=_nib_to_sitk(pred)
+
+        # nib -> sitk conversions are an easy place to flip/transpose axes: compare with the CT
+        ct = sitk.ImageFileReader()
+        ct.SetFileName(ct_path)
+        ct.ReadImageInformation()
+        if (tuple(pred.GetSize()) != tuple(ct.GetSize())
+                or not np.allclose(pred.GetSpacing(), ct.GetSpacing(), atol=1e-3)
+                or not np.allclose(pred.GetOrigin(), ct.GetOrigin(), atol=1e-3)
+                or not np.allclose(pred.GetDirection(), ct.GetDirection(), atol=1e-3)):
+            warnings.warn(f"{subject}: TotalSegmentator output and CT are not on the same grid "
+                          f"(size {pred.GetSize()} vs {ct.GetSize()}, ...) -> subject skipped")
+            continue
+
+        pred_arr = sitk.GetArrayFromImage(pred)
+        empty = []
+        for name, idx, mask_path, ct_copy in zip(target_bones, label_indices, mask_paths, ct_copies):
+            mask_arr = (pred_arr == idx).astype(np.uint8)
+            if not mask_arr.any():
+                empty.append(name)
+            mask = sitk.GetImageFromArray(mask_arr)
+            mask.CopyInformation(pred)
+            sitk.WriteImage(mask, mask_path, useCompression=True)
+            shutil.copy2(ct_path, ct_copy)  # original CT stays untouched
+        if empty:
+            tqdm.tqdm.write(f"{subject}: no TotalSegmentator voxels for {empty} (empty masks written)")
 
 
 def vertex_lattice_check(stl_path, nrrd_path, stl_is_ras=False, eps=0.03):
