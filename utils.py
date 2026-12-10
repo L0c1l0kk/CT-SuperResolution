@@ -17,10 +17,9 @@ from totalsegmentator.map_to_binary import class_map, class_map_5_parts, map_tas
 import totalsegmentator.nnunet as ts_nnunet
 
 from vtkmodules.util.numpy_support import vtk_to_numpy, numpy_to_vtk, numpy_to_vtkIdTypeArray
-from surface_distance import metrics as surface_metrics
 
 
-from config import HFValid, HFValid_pred_path, TARGETS, Fischer, Fischer_pred_path
+from config import HFValid, HFValid_pred_path, TARGETS, FISCHER_TARGETS, TS_FISCHER_MAP, Fischer, Fischer_pred_path
 
 def stl_to_ct_mask(stl_path, ct_path=None, ct_image=None):
     
@@ -126,6 +125,38 @@ def image_to_mesh(img: sitk.Image, level=0.5):
     verts_mm = origin + (idx_xyz * spacing) @ D.T
     return trimesh.Trimesh(verts_mm, faces, process=False)
 
+def vertex_lattice_check(stl_path, nrrd_path, stl_is_ras=False, eps=0.03):
+    img = sitk.ReadImage(nrrd_path)
+    v = np.asarray(trimesh.load_mesh(stl_path).vertices, dtype=float).copy()
+    if stl_is_ras:
+        v[:, :2] *= -1  # RAS -> LPS
+
+    spacing = np.array(img.GetSpacing())
+    origin = np.array(img.GetOrigin())
+    D = np.array(img.GetDirection()).reshape(3, 3)
+
+    # physical -> continuous index (x, y, z); integer index = voxel centre
+    idx = ((v - origin) @ D) / spacing
+
+    # sanity: are the vertices inside the volume at all?
+    size = np.array(img.GetSize())
+    inside = np.all((idx > -0.5) & (idx < size - 0.5), axis=1).mean()
+
+    frac = idx % 1.0
+    on_centre = (frac < eps) | (frac > 1 - eps)   # fractional part ~ 0
+    on_mid = np.abs(frac - 0.5) < eps             # fractional part ~ 0.5
+    on_lattice = on_centre | on_mid
+
+    all3 = on_lattice.all(axis=1).mean()
+    one_mid = ((on_mid.sum(axis=1) == 1) & (on_centre.sum(axis=1) == 2)).mean()
+    chance = (4 * eps) ** 3                       # expected if fractional parts were uniform
+
+    print(f"vertices inside volume:                {inside:.3f}")
+    print(f"all 3 axes on {{0, 0.5}} lattice:         {all3:.3f}  (chance ~ {chance:.4f})")
+    print(f"exactly one axis at 0.5, two at 0:     {one_mid:.3f}")
+    for ax, name in enumerate("xyz"):
+        h, _ = np.histogram(frac[:, ax], bins=10, range=(0, 1))
+        print(f"axis {name} fractional-part histogram:", (h / h.sum()).round(3)) 
 
 def _closest_distances(mesh_pv: pv.PolyData, pts: np.ndarray) -> np.ndarray:
     # exact point-to-triangle distances
@@ -541,22 +572,31 @@ def ts_predict_hfvalid(subject_ids: list[int] | str, device: str = "gpu", output
             lowres_mask = nib.Nifti1Image((lowres_array == label).astype(np.uint8), lowres["labels"].affine)
             nib.save(lowres_mask, os.path.join(out_dir, f"{name}_mask_1p5mm.nii.gz"))
             nib.save(lowres["probs"][name], os.path.join(out_dir, f"{name}_prob_1p5mm.nii.gz"))
-            
 
-def ts_predict_inf(subject_ids: list[int] | str, target_bones: list[str] | list[int], device: str = "gpu", output_dir: str = Fischer_pred_path, overwrite: bool = False) -> None:
-    """Run TotalSegmentator (standard 1.5 mm `total` model) for inference, primarily designed for Fischer lower-extremity CT.
+# ------------------------ INFERENCE ON FISCHER, this is the part that could be packaged as a standalone pipeline with the model weights ------------------------            
 
-    Written to <output_dir>:
-        imagesTs/<subject_id>_<bone_id>_0001.nii.gz                       per-subject per-bone coarse masks (TotalSegmentator output)
-        imagesTs/<subject_id>_<bone_id>_0000.nii.gz                       original CT image for each subject and bone
+def ts_predict_inf(
+    subject_ids: list[int] | str,
+    images_dir: str = os.path.join(Fischer, "lower_extremity_ct", "imagesTr"),
+    labels_dir: str = os.path.join(Fischer, "lower_extremity_ct", "labelsTr"),
+    target_bones: list[str] | list[int] = FISCHER_TARGETS,
+    device: str = "gpu",
+    output_dir: str = Fischer_pred_path,
+    overwrite: bool = False,
+) -> str:
+    r"""Run TotalSegmentator (standard 1.5 mm `total` model) for inference, primarily designed for Fischer lower-extremity CT.
+    if target_bones is a list of strings, it must be a subset of the 104 TotalSegmentator bone names (see class_map["total"]).
+    if target_bones is a list of integers, it must be a subset of the 104 TotalSegmentator bone labels (see class_map["total"].values()).
+
+    Written to \<output_dir\>/imagesTs/:
+        \<subject_id>\_\<bone_id>\_0001.nii.gz                       per-subject per-bone coarse masks (TotalSegmentator output)
+        \<subject_id>\_\<bone_id>\_0000.nii.gz                       original CT image for each subject and bone
 
     The coarse mask is binary (0/1) and holds one bone: target_bones[k] of subject s is case
     s_k. Empty masks (TotalSegmentator found nothing) are written too, so the
     numbering stays complete. Subjects whose files all exist are skipped unless overwrite=True.
     """
-
-    images_dir = os.path.join(Fischer, "lower_extremity_ct","imagesTr")
-    labels_dir = os.path.join(Fischer, "lower_extremity_ct","labelsTr")
+    
     if isinstance(subject_ids, str):
         if subject_ids.lower() != "all":
             raise ValueError(f"Invalid subject_ids string: {subject_ids}. Use 'all' or a list of integers.")
@@ -614,37 +654,91 @@ def ts_predict_inf(subject_ids: list[int] | str, target_bones: list[str] | list[
             shutil.copy2(ct_path, ct_copy)  # original CT stays untouched
         if empty:
             tqdm.tqdm.write(f"{subject}: no TotalSegmentator voxels for {empty} (empty masks written)")
+            
+    return out_dir
 
+import re
 
-def vertex_lattice_check(stl_path, nrrd_path, stl_is_ras=False, eps=0.03):
-    img = sitk.ReadImage(nrrd_path)
-    v = np.asarray(trimesh.load_mesh(stl_path).vertices, dtype=float).copy()
-    if stl_is_ras:
-        v[:, :2] *= -1  # RAS -> LPS
+def return_subject_bone(fn:str)->tuple[int,str]:
+    """Extract subject id and bone name from a filename like 001_001.nii.gz"""
+    m = re.match(r"(\d{3})_(\d{3})\.nii\.gz$", fn)
+    if not m:
+        raise ValueError(f"Filename does not match expected pattern: {fn}")
+    subject_id = int(m.group(1))
+    bone_id = class_map["total"][int(m.group(2))]
+    return subject_id, bone_id
 
-    spacing = np.array(img.GetSpacing())
-    origin = np.array(img.GetOrigin())
-    D = np.array(img.GetDirection()).reshape(3, 3)
+def query_prediction(pred_dir:str, subject:int, bone:str|int, ts:bool=False) -> str:
+    """Return the path to the prediction file for a given subject and bone."""
+    bone_idx = _total_inv[bone] if isinstance(bone, str) else bone
+    pred_path = Path(pred_dir) / f"{subject:03d}_{bone_idx:03d}.nii.gz" if not ts else Path(pred_dir) / f"{subject:03d}_{bone_idx:03d}_0001.nii.gz"
+    if not pred_path.exists():
+        raise FileNotFoundError(f"Prediction file not found: {pred_path}")
+    return str(pred_path)
 
-    # physical -> continuous index (x, y, z); integer index = voxel centre
-    idx = ((v - origin) @ D) / spacing
+def calculate_stats(pred_dir:str, train_dir:str, gt_dir:str, target_bones:list[str]|list[int]) -> pd.DataFrame:
+    """Calculate per subject per bone metrics for predictions in pred_dir against ground truth in gt_dir, both for the TS coarse masks and the guided model's output. Returns a dataframe of metrics.
+        target bones must be a list of TotalSegmentator's class names or the corresponding int labels."""
+    
+    if not Path(pred_dir).exists():
+        raise FileNotFoundError(f"Prediction directory not found: {pred_dir}")
+    
+    if not Path(gt_dir).exists():
+        raise FileNotFoundError(f"Ground truth directory not found: {gt_dir}")
+    
+    if not target_bones:
+        raise ValueError("target_bones list is empty.")
+    
+    if not Path(train_dir).exists():
+            raise FileNotFoundError(f"Training directory not found: {train_dir}")
+    
+    target_bones=[_total_inv[b] for b in target_bones] if isinstance(target_bones[0], str) else target_bones
+    
 
-    # sanity: are the vertices inside the volume at all?
-    size = np.array(img.GetSize())
-    inside = np.all((idx > -0.5) & (idx < size - 0.5), axis=1).mean()
-
-    frac = idx % 1.0
-    on_centre = (frac < eps) | (frac > 1 - eps)   # fractional part ~ 0
-    on_mid = np.abs(frac - 0.5) < eps             # fractional part ~ 0.5
-    on_lattice = on_centre | on_mid
-
-    all3 = on_lattice.all(axis=1).mean()
-    one_mid = ((on_mid.sum(axis=1) == 1) & (on_centre.sum(axis=1) == 2)).mean()
-    chance = (4 * eps) ** 3                       # expected if fractional parts were uniform
-
-    print(f"vertices inside volume:                {inside:.3f}")
-    print(f"all 3 axes on {{0, 0.5}} lattice:         {all3:.3f}  (chance ~ {chance:.4f})")
-    print(f"exactly one axis at 0.5, two at 0:     {one_mid:.3f}")
-    for ax, name in enumerate("xyz"):
-        h, _ = np.histogram(frac[:, ax], bins=10, range=(0, 1))
-        print(f"axis {name} fractional-part histogram:", (h / h.sum()).round(3)) 
+    subjects={f.name.removesuffix(f"_{b:03d}.nii.gz") for f in Path(pred_dir).glob("*_*.nii.gz") for b in target_bones if f.name.endswith(f"_{b:03d}.nii.gz")}
+    
+    rows=[]
+    for subject in subjects:
+        for bone in target_bones:
+            try:
+                guided_pred= sitk.ReadImage(query_prediction(pred_dir, int(subject), bone))
+                ts_pred=sitk.ReadImage(query_prediction(train_dir, int(subject), bone, ts=True))
+                gt_path=Path(gt_dir) / subject / f"{TS_FISCHER_MAP[class_map['total'][bone]]}.stl"
+                if not gt_path.exists():
+                    warnings.warn(f"Ground truth STL not found for subject {subject}, bone {bone}: {gt_path}")
+            except RuntimeError as e:
+                warnings.warn(f"Couldn't read one of the images, exception: {e}")
+                continue
+            except FileNotFoundError as e:
+                warnings.warn(f"Couldn't find at least one of the guided prediction, the totalsegmentator prediction, or the ground truth, exception: {e}")
+                continue
+            
+            guided_metrics={}
+            ts_metrics={}
+            
+            try:
+                guided_metrics=calculate_metrics(guided_pred,gt_path)
+                            
+                guided_dices=guided_metrics["surface_dice"]
+                guided_metrics["surface_dice_0.5mm"]=float(guided_dices[0.5])
+                guided_metrics["surface_dice_1mm"]=float(guided_dices[1])
+            except Exception as e:
+                warnings.warn(f"Metric calculation failed for subject {subject}, bone {class_map["total"][bone]} for the guided model. Mask might be empty.")
+            guided_metrics.update({"subject_id":int(subject),"bone":class_map["total"][bone],"model":"guided"})
+            
+            try:
+                ts_metrics=calculate_metrics(ts_pred,gt_path)
+                            
+                ts_dices=ts_metrics["surface_dice"]
+                ts_metrics["surface_dice_0.5mm"]=float(ts_dices[0.5])
+                ts_metrics["surface_dice_1mm"]=float(ts_dices[1])
+            
+            except Exception as e:
+                 warnings.warn(f"Metric calculation failed for subject {subject}, bone {class_map["total"][bone]} for totalsegmentator. Mask might be empty.")
+            ts_metrics.update({"subject_id":int(subject),"bone":class_map["total"][bone],"model":"ts"})
+                        
+            
+            rows.append(guided_metrics)
+            rows.append(ts_metrics)
+            
+    return pd.DataFrame(rows).sort_values(["subject_id","bone","model"]).reset_index(drop=True)
