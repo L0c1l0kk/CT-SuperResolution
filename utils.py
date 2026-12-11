@@ -575,6 +575,32 @@ def ts_predict_hfvalid(subject_ids: list[int] | str, device: str = "gpu", output
 
 # ------------------------ INFERENCE ON FISCHER, this is the part that could be packaged as a standalone pipeline with the model weights ------------------------            
 
+def crop_bone(ct_image: sitk.Image, coarse_mask: sitk.Image, margin_factor: float=0.1, min_margin: int=15) -> tuple(sitk.Image, sitk.Image):
+    """Crop the CT image and coarse mask to the bounding box of the bone, with a margin.
+    The margin is computed as a fraction of the bounding box size, but at least `min_margin` milimeters in each direction. The bounding box is computed from the coarse mask.
+    Returns the cropped CT image and the cropped coarse mask.
+    """
+    
+    stats=sitk.LabelShapeStatisticsImageFilter()
+    stats.Execute(coarse_mask)
+    bbox=stats.GetBoundingBox(1)
+    
+    index=np.array(bbox[:3])
+    size=np.array(bbox[3:])
+    spacing=np.array(ct_image.GetSpacing())
+    
+    min_margin_voxels=np.ceil(min_margin/spacing)
+    translations=np.maximum(np.ceil(size*2*margin_factor),2*min_margin_voxels).astype(int)
+    size=size+translations
+    start=np.maximum(index-translations//2,0)
+    end=np.minimum(start+size,np.asarray(ct_image.GetSize()))
+    size=end-start
+    
+    cropped_mask=sitk.RegionOfInterest(coarse_mask,size=size.tolist(),index=start.tolist())
+    cropped_ct=sitk.RegionOfInterest(ct_image,size=size.tolist(),index=start.tolist())
+    
+    return cropped_mask, cropped_ct
+
 def ts_predict_inf(
     subject_ids: list[int] | str,
     images_dir: str = os.path.join(Fischer, "lower_extremity_ct", "imagesTr"),
@@ -644,14 +670,16 @@ def ts_predict_inf(
 
         pred_arr = sitk.GetArrayFromImage(pred)
         empty = []
-        for name, idx, mask_path, ct_copy in zip(target_bones, label_indices, mask_paths, ct_copies):
+        for name, idx, mask_path, ct_copy_path in zip(target_bones, label_indices, mask_paths, ct_copies):
             mask_arr = (pred_arr == idx).astype(np.uint8)
             if not mask_arr.any():
                 empty.append(name)
+            ct = sitk.ReadImage(ct_path)  # read for cropping
             mask = sitk.GetImageFromArray(mask_arr)
             mask.CopyInformation(pred)
+            mask, ct = crop_bone(ct, mask)
             sitk.WriteImage(mask, mask_path, useCompression=True)
-            shutil.copy2(ct_path, ct_copy)  # original CT stays untouched
+            sitk.WriteImage(ct, ct_copy_path, useCompression=True)
         if empty:
             tqdm.tqdm.write(f"{subject}: no TotalSegmentator voxels for {empty} (empty masks written)")
             
