@@ -6,7 +6,7 @@ import trimesh, os, tqdm
 import pyvista as pv
 
 from utils import stl_to_ct_mask, image_to_mesh, calculate_metrics
-from config import HFValid, pred_path
+from config import HFValid, HFValid_pred_path
 
 def _calculate_new_size(old_size, old_spacing, new_spacing):
     """Calculate the new size of an image given the old size, old spacing, and new spacing."""
@@ -129,7 +129,7 @@ def round_trip(stl_path, spacing:np.ndarray, margin=5.0):
     metrics = calculate_metrics(img, stl_path, stl_is_ras=False)
     return metrics
 
-def run_all_baselines(subject_ids:list[int]|str,data_path=HFValid, round_trip_margin=5.0, threshold=0.5, ts_pred_path=pred_path):
+def run_all_baselines(subject_ids:list[int]|str,data_path=HFValid, round_trip_margin=5.0, threshold=0.5, ts_pred_path=HFValid_pred_path):
     
     """Run all baselines for a list of subject IDs or a single subject ID. 
     Returns a dictionary of metrics for each baseline and each subject."""
