@@ -647,7 +647,7 @@ def ts_predict_inf(
 
     for subject in tqdm.tqdm(sorted(available_subjects), desc="TotalSegmentator predictions"):
         ct_path = os.path.join(images_dir, f"{subject}_0000.nii.gz")
-        case_ids = [f"{subject}_{k:03d}" for k in range(n_bones)]
+        case_ids = [f"{subject}_{k:03d}" for k in label_indices]
         mask_paths = [os.path.join(out_dir, f"{c}_0001.nii.gz") for c in case_ids]
         ct_copies = [os.path.join(out_dir, f"{c}_0000.nii.gz") for c in case_ids]
         if not overwrite and all(os.path.exists(p) for p in mask_paths + ct_copies):
@@ -669,12 +669,14 @@ def ts_predict_inf(
             continue
 
         pred_arr = sitk.GetArrayFromImage(pred)
+        ct = sitk.ReadImage(ct_path)  # read for cropping
         empty = []
+        
         for name, idx, mask_path, ct_copy_path in zip(target_bones, label_indices, mask_paths, ct_copies):
             mask_arr = (pred_arr == idx).astype(np.uint8)
             if not mask_arr.any():
                 empty.append(name)
-            ct = sitk.ReadImage(ct_path)  # read for cropping
+            
             mask = sitk.GetImageFromArray(mask_arr)
             mask.CopyInformation(pred)
             mask, ct = crop_bone(ct, mask)
@@ -770,3 +772,160 @@ def calculate_stats(pred_dir:str, train_dir:str, gt_dir:str, target_bones:list[s
             rows.append(ts_metrics)
             
     return pd.DataFrame(rows).sort_values(["subject_id","bone","model"]).reset_index(drop=True)
+
+def plot_metrics2(
+    df: pd.DataFrame,
+    out_path=None,
+    bone_col: str = "bone",
+    model_col: str = "model",
+    subject_col: str = "subject_id",
+    metrics: list[str] | None = None,
+    exclude_cols: tuple = ("fold", "index"),
+    sharey: bool = True,
+):
+    """
+    Plot model comparisons for every bone and metric.
+
+    Layout:
+        Rows    = bones
+        Columns = metrics
+        Each panel = side-by-side boxplots for each model,
+                     with individual observations overlaid.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Data containing bone, model, and metric columns.
+    out_path : str or Path, optional
+        Save the resulting figure.
+    bone_col : str
+        Column identifying the bone.
+    model_col : str
+        Column identifying the model.
+    subject_col : str
+        Subject identifier; excluded from numeric metrics.
+    metrics : list[str], optional
+        Explicit list of metrics to plot. Otherwise, all numeric
+        columns except identifier columns are selected.
+    exclude_cols : tuple
+        Additional columns to exclude from metric selection.
+    sharey : bool
+        Use the same y-axis limits across bones for each metric.
+    """
+
+    for col in (bone_col, model_col):
+        if col not in df.columns:
+            raise KeyError(f"'{col}' not found in df")
+
+    # Identify metrics
+    excluded = set(exclude_cols) | {bone_col, model_col, subject_col}
+
+    if metrics is None:
+        metrics = [
+            c for c in df.select_dtypes(include="number").columns
+            if c not in excluded
+        ]
+    else:
+        missing = [c for c in metrics if c not in df.columns]
+        if missing:
+            raise KeyError(f"Metrics not found: {missing}")
+
+        non_numeric = [
+            c for c in metrics
+            if not pd.api.types.is_numeric_dtype(df[c])
+        ]
+        if non_numeric:
+            raise TypeError(f"Non-numeric metrics: {non_numeric}")
+
+    if not metrics:
+        raise ValueError("No numeric metrics found to plot.")
+
+    bones = df[bone_col].dropna().unique()
+    models = df[model_col].dropna().unique()
+
+    if len(bones) == 0 or len(models) == 0:
+        raise ValueError("No valid bones or models found.")
+
+    # Figure layout
+    nrows = len(bones)
+    ncols = len(metrics)
+
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(5 * ncols, 4 * nrows),
+        squeeze=False,
+        sharey="col" if sharey else False,
+    )
+
+    rng = np.random.default_rng(0)
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+
+    for i, bone in enumerate(bones):
+        bone_df = df[df[bone_col] == bone]
+
+        for j, metric in enumerate(metrics):
+            ax = axes[i, j]
+
+            for k, model in enumerate(models):
+                values = bone_df.loc[
+                    bone_df[model_col] == model, metric
+                ].dropna().to_numpy(float)
+
+                if len(values) == 0:
+                    continue
+
+                x = k + 1
+                color = colors[k % len(colors)]
+
+                # Boxplot
+                bp = ax.boxplot(
+                    [values],
+                    positions=[x],
+                    widths=0.55,
+                    showmeans=True,
+                    showfliers=False,
+                    patch_artist=True,
+                )
+
+                for box in bp["boxes"]:
+                    box.set(
+                        facecolor=color,
+                        edgecolor=color,
+                        alpha=0.2,
+                    )
+
+                for element in ("whiskers", "caps", "medians", "means"):
+                    for artist in bp[element]:
+                        artist.set_color(color)
+
+                # Individual observations
+                jitter = rng.uniform(-0.12, 0.12, len(values))
+
+                ax.scatter(
+                    x + jitter,
+                    values,
+                    s=14,
+                    alpha=0.55,
+                    color=color,
+                    zorder=3,
+                )
+
+            ax.set_xticks(
+                range(1, len(models) + 1),
+                [str(m) for m in models],
+                rotation=30,
+                ha="right",
+            )
+
+            ax.set_title(f"{bone} — {_title(metric)}", fontsize=10)
+            ax.grid(axis="y", alpha=0.3)
+            ax.set_axisbelow(True)
+
+    fig.suptitle("Metric distributions by bone and model", fontsize=14)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+
+    if out_path is not None:
+        fig.savefig(out_path, dpi=150, bbox_inches="tight")
+
+    return fig
